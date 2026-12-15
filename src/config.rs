@@ -3,7 +3,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+
+fn default_idle_timeout_secs() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
 pub const DEFAULT_CONFIG_TOML: &str = r#"# waytime configuration
+
+# Idle timeout in seconds before pausing screen time tracking (0 to disable).
+idle_timeout_secs = 300
 
 # List of application IDs to ignore from screen time tracking.
 # Matching is case-insensitive.
@@ -23,14 +32,28 @@ ignore_apps = []
 # Development = "2h"
 "#;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Config {
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
     #[serde(default)]
     pub ignore_apps: HashSet<String>,
     #[serde(default)]
     pub categories: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub limits: HashMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            ignore_apps: HashSet::new(),
+            categories: HashMap::new(),
+            limits: HashMap::new(),
+        }
+    }
 }
 
 impl Config {
@@ -403,5 +426,44 @@ steam = "45m"
         assert_eq!(empty_loaded, Config::default());
         assert!(empty_loaded.categories.is_empty());
         assert!(empty_loaded.limits.is_empty());
+    }
+
+    #[test]
+    fn test_idle_timeout_secs_default_and_backward_compatibility() {
+        assert_eq!(Config::default().idle_timeout_secs, 300);
+
+        let empty_loaded: Config = toml::from_str("").expect("failed to parse empty TOML");
+        assert_eq!(empty_loaded.idle_timeout_secs, 300);
+
+        let default_toml_loaded: Config =
+            toml::from_str(DEFAULT_CONFIG_TOML).expect("failed to parse DEFAULT_CONFIG_TOML");
+        assert_eq!(default_toml_loaded, Config::default());
+        assert_eq!(default_toml_loaded.idle_timeout_secs, 300);
+
+        let legacy_toml = r#"
+ignore_apps = ["swaylock"]
+
+[categories]
+Development = ["code"]
+"#;
+        let legacy_loaded: Config = toml::from_str(legacy_toml).expect("failed to parse legacy TOML");
+        assert_eq!(legacy_loaded.idle_timeout_secs, 300);
+        assert!(legacy_loaded.is_ignored("swaylock"));
+    }
+
+    #[test]
+    fn test_idle_timeout_secs_custom_values_and_validation() {
+        let custom: Config = toml::from_str("idle_timeout_secs = 120").expect("failed to parse");
+        assert_eq!(custom.idle_timeout_secs, 120);
+
+        let serialized = toml::to_string(&custom).expect("failed to serialize");
+        let round_trip: Config = toml::from_str(&serialized).expect("failed to deserialize");
+        assert_eq!(round_trip, custom);
+
+        let disabled: Config = toml::from_str("idle_timeout_secs = 0").expect("failed to parse");
+        assert_eq!(disabled.idle_timeout_secs, 0);
+
+        assert!(toml::from_str::<Config>("idle_timeout_secs = -5").is_err());
+        assert!(toml::from_str::<Config>(r#"idle_timeout_secs = "5m""#).is_err());
     }
 }

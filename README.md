@@ -10,7 +10,7 @@ Zero-overhead screen time tracker for Wayland & KDE Plasma written in Rust.
 ## Features
 
 - **Zero-overhead:** Event-driven architecture via KWin scripts and D-Bus signals (no busy loops, ~1.5MB RAM).
-- **Accurate tracking:** Automatically pauses on screen lock (`Meta+L`), display sleep, and system suspend.
+- **Accurate tracking:** Automatically pauses on user idle (`ext-idle-notify-v1`), screen lock (`Meta+L`), display sleep, and system suspend while respecting media playback (MPRIS2) and D-Bus idle inhibitors.
 - **Categorization & Limits:** Map applications into custom categories and enforce daily time limits.
 - **Desktop Notifications:** Real-time freedesktop D-Bus alerts via `zbus` when daily screen time limits are reached.
 - **Flexible Date Filtering:** Query specific dates, custom date intervals (`--from`/`--to`), or rolling windows (`--since`).
@@ -64,6 +64,9 @@ $EDITOR $(waytime --config-path)
 
 Example `config.toml`:
 ```toml
+# Seconds of user inactivity before pausing tracking (default: 300, 0 to disable)
+idle_timeout_secs = 300
+
 # Applications to exclude from tracking
 ignore_apps = [
     "kwin_wayland",
