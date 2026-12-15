@@ -40,6 +40,11 @@ impl Tracker {
     }
 
     fn close_active_session(&mut self, now: i64) {
+        if self.is_paused {
+            self.active_session = None;
+            return;
+        }
+
         if let Some(mut prev) = self.active_session.take() {
             if now > prev.ended_at {
                 prev.ended_at = now;
@@ -61,51 +66,75 @@ impl Tracker {
     }
 
     pub fn pause(&mut self) {
+        self.pause_at(Local::now().timestamp());
+    }
+
+    pub fn pause_at(&mut self, now: i64) {
         if self.is_paused {
             return;
         }
 
         if let Some(session) = &mut self.active_session {
-            let now = Local::now().timestamp();
-            session.ended_at = now;
+            if now > session.ended_at {
+                session.ended_at = now;
+            }
             let duration = session.ended_at - session.started_at;
             if duration >= 1 {
                 if let Some(id) = session.db_id {
                     let _ = self.db.update_interval_end(id, session.ended_at);
-                } else if let Ok(id) = self.db.insert_interval(
-                    &session.app_id,
-                    &session.title,
-                    session.started_at,
-                    session.ended_at,
-                ) {
-                    session.db_id = Some(id);
+                } else {
+                    let _ = self.db.insert_interval(
+                        &session.app_id,
+                        &session.title,
+                        session.started_at,
+                        session.ended_at,
+                    );
                 }
             }
+            session.db_id = None;
+            session.started_at = session.ended_at;
         }
 
         self.is_paused = true;
     }
 
     pub fn resume(&mut self) {
+        self.resume_at(Local::now().timestamp());
+    }
+
+    pub fn resume_at(&mut self, now: i64) {
         if !self.is_paused {
             return;
         }
 
         self.is_paused = false;
-        let now = Local::now().timestamp();
         if let Some(session) = &mut self.active_session {
             session.started_at = now;
             session.ended_at = now;
             session.db_id = None;
         }
+        self.check_limits(now);
     }
 
     pub fn handle_window_event(&mut self, event: WindowEvent) {
-        if self.is_paused {
-            self.is_paused = false;
-        }
+        self.handle_window_event_at(event, Local::now().timestamp());
+    }
 
-        let now = Local::now().timestamp();
+    pub fn handle_window_event_at(&mut self, event: WindowEvent, now: i64) {
+        if self.is_paused {
+            if event.app_id.trim().is_empty() || self.config.is_ignored(&event.app_id) {
+                self.active_session = None;
+            } else {
+                self.active_session = Some(ActiveSession {
+                    db_id: None,
+                    app_id: event.app_id,
+                    title: event.title,
+                    started_at: now,
+                    ended_at: now,
+                });
+            }
+            return;
+        }
 
         if event.app_id.trim().is_empty() {
             self.close_active_session(now);
@@ -261,13 +290,21 @@ impl Tracker {
     }
 
     pub fn flush(&mut self) {
-        let now = Local::now().timestamp();
+        self.flush_at(Local::now().timestamp());
+    }
+
+    pub fn flush_at(&mut self, now: i64) {
         self.close_active_session(now);
     }
 
     #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         self.active_session.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn is_paused(&self) -> bool {
+        self.is_paused
     }
 
     #[cfg(test)]
@@ -529,6 +566,107 @@ mod tests {
         let day2 = tracker.last_alert_day;
         assert!(day2.is_some());
         assert_ne!(day1, day2);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_pause_and_resume_excludes_idle_duration() {
+        let (db, db_path) = setup_test_db();
+        let mut tracker = Tracker::new(db, Config::default());
+        let t0 = 1_700_000_000i64;
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "firefox".to_string(),
+                title: "Docs".to_string(),
+            },
+            t0,
+        );
+        tracker.heartbeat(t0 + 60);
+        tracker.pause_at(t0 + 90);
+        assert!(tracker.is_paused());
+
+        // Heartbeats while paused must not extend tracked time
+        tracker.heartbeat(t0 + 300);
+        tracker.heartbeat(t0 + 600);
+
+        // Resume at t0 + 600 and advance for 30s
+        tracker.resume_at(t0 + 600);
+        assert!(!tracker.is_paused());
+        tracker.heartbeat(t0 + 630);
+        tracker.flush_at(t0 + 630);
+
+        let summaries = tracker.db.get_summary_range(t0 - 10, t0 + 700).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].app_id, "firefox");
+        assert_eq!(summaries[0].duration_sec, 90 + 30);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_window_title_update_while_paused_stays_paused() {
+        let (db, db_path) = setup_test_db();
+        let mut tracker = Tracker::new(db, Config::default());
+        let t0 = 1_700_000_000i64;
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "kitty".to_string(),
+                title: "shell".to_string(),
+            },
+            t0,
+        );
+        tracker.pause_at(t0 + 20);
+        assert!(tracker.is_paused());
+
+        // Background window title change while AFK must NOT unpause
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "kitty".to_string(),
+                title: "shell (1)".to_string(),
+            },
+            t0 + 200,
+        );
+        assert!(tracker.is_paused());
+
+        tracker.heartbeat(t0 + 250);
+        tracker.resume_at(t0 + 300);
+        assert!(!tracker.is_paused());
+        assert_eq!(tracker.active_app_id(), Some("kitty"));
+        tracker.flush_at(t0 + 315);
+
+        let summaries = tracker.db.get_summary_range(t0 - 10, t0 + 400).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].duration_sec, 20 + 15);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_flush_while_paused_discards_idle_gap() {
+        let (db, db_path) = setup_test_db();
+        let mut tracker = Tracker::new(db, Config::default());
+        let t0 = 1_700_000_000i64;
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "code".to_string(),
+                title: "main.rs".to_string(),
+            },
+            t0,
+        );
+        tracker.pause_at(t0 + 45);
+        assert!(tracker.is_paused());
+
+        // Daemon shuts down while paused at t0 + 500
+        tracker.flush_at(t0 + 500);
+        assert!(tracker.is_idle());
+
+        let summaries = tracker.db.get_summary_range(t0 - 10, t0 + 600).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].duration_sec, 45);
 
         let _ = fs::remove_file(db_path);
     }
