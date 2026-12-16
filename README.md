@@ -3,13 +3,14 @@
 [![crates.io](https://img.shields.io/crates/v/waytime.svg)](https://crates.io/crates/waytime)
 ![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)
 ![MIT](https://img.shields.io/badge/license-MIT-green)
-![platform](https://img.shields.io/badge/platform-Wayland%20%7C%20KDE-blue)
+![platform](https://img.shields.io/badge/platform-Wayland-blue)
 
-Zero-overhead screen time tracker for Wayland & KDE Plasma written in Rust.
+Zero-overhead screen time and application usage tracker for Wayland written in Rust.
 
 ## Features
 
-- **Zero-overhead:** Event-driven architecture via KWin scripts and D-Bus signals (no busy loops, ~1.5MB RAM).
+- **Universal Wayland support:** Native tracking via `ext-foreign-toplevel-list-v1` (with `zwlr-foreign-toplevel-manager-v1` fallback) for Sway, Hyprland, River, COSMIC, plus dedicated KWin D-Bus backend for KDE Plasma — automatically detected at startup.
+- **Zero-overhead & resilient:** Purely event-driven architecture (~1.5MB RAM, no busy polling) with automatic socket reconnection across compositor restarts.
 - **Accurate tracking:** Automatically pauses on user idle (`ext-idle-notify-v1`), screen lock (`Meta+L`), display sleep, and system suspend while respecting media playback (MPRIS2) and D-Bus idle inhibitors.
 - **Categorization & Limits:** Map applications into custom categories and enforce daily time limits.
 - **Desktop Notifications:** Real-time freedesktop D-Bus alerts via `zbus` when daily screen time limits are reached.

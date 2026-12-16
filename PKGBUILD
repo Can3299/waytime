@@ -1,8 +1,8 @@
 # Maintainer: nxoji
 pkgname=waytime
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc="Zero-overhead screen time tracker for Wayland & KDE Plasma"
+pkgdesc="Zero-overhead screen time and application usage tracker for Wayland"
 arch=('x86_64')
 url="https://github.com/nxoji/waytime"
 license=('MIT')
