@@ -4,6 +4,12 @@ use crate::watcher::WindowEvent;
 use chrono::{Local, NaiveDate, TimeZone};
 use std::collections::HashSet;
 
+/// Maximum plausible time between two handled events while the computer is
+/// awake. Heartbeats arrive every 30s, so a larger gap means the intervening
+/// time was never observed (suspend, stall, ...): the segment must be closed
+/// at the last-seen time instead of being credited across the gap.
+pub const MAX_GAP_SECS: i64 = 90;
+
 #[derive(Debug)]
 struct ActiveSession {
     db_id: Option<i64>,
@@ -18,6 +24,7 @@ pub struct Tracker {
     config: Config,
     active_session: Option<ActiveSession>,
     is_paused: bool,
+    last_seen_at: i64,
     pub notified_limits: HashSet<String>,
     pub last_alert_day: Option<NaiveDate>,
 }
@@ -29,6 +36,7 @@ impl Tracker {
             config,
             active_session: None,
             is_paused: false,
+            last_seen_at: Local::now().timestamp(),
             notified_limits: HashSet::new(),
             last_alert_day: None,
         }
@@ -65,11 +73,54 @@ impl Tracker {
         }
     }
 
+    /// If the time since the last handled event exceeds a plausible awake
+    /// gap (suspend, freeze, backwards clock jump), close the current
+    /// segment at the last-seen time and start a fresh segment at `now`
+    /// instead of crediting the unobserved gap. While paused the segment
+    /// was already closed at pause time, so only the counters are reset.
+    /// Returns true when a stale gap was discarded.
+    fn break_if_stale(&mut self, now: i64) -> bool {
+        let gap = now - self.last_seen_at;
+        if !(0..=MAX_GAP_SECS).contains(&gap) {
+            eprintln!(
+                "[waytime] Discarding unobserved gap of {gap}s (last seen {}, now {}); segment boundary reset",
+                self.last_seen_at, now
+            );
+            if let Some(session) = &mut self.active_session {
+                if !self.is_paused {
+                    session.ended_at = self.last_seen_at;
+                    let duration = session.ended_at - session.started_at;
+                    if duration >= 1 {
+                        if let Some(id) = session.db_id {
+                            let _ = self.db.update_interval_end(id, session.ended_at);
+                        } else {
+                            let _ = self.db.insert_interval(
+                                &session.app_id,
+                                &session.title,
+                                session.started_at,
+                                session.ended_at,
+                            );
+                        }
+                    }
+                }
+                session.started_at = now;
+                session.ended_at = now;
+                session.db_id = None;
+            }
+            self.last_seen_at = now;
+            return true;
+        }
+        self.last_seen_at = now;
+        false
+    }
+
     pub fn pause(&mut self) {
         self.pause_at(Local::now().timestamp());
     }
 
     pub fn pause_at(&mut self, now: i64) {
+        self.break_if_stale(now);
+
         if self.is_paused {
             return;
         }
@@ -103,6 +154,8 @@ impl Tracker {
     }
 
     pub fn resume_at(&mut self, now: i64) {
+        self.break_if_stale(now);
+
         if !self.is_paused {
             return;
         }
@@ -121,6 +174,8 @@ impl Tracker {
     }
 
     pub fn handle_window_event_at(&mut self, event: WindowEvent, now: i64) {
+        self.break_if_stale(now);
+
         if self.is_paused {
             if event.app_id.trim().is_empty() || self.config.is_ignored(&event.app_id) {
                 self.active_session = None;
@@ -169,6 +224,10 @@ impl Tracker {
     }
 
     pub fn heartbeat(&mut self, now: i64) {
+        // Runs even while paused so last_seen_at keeps tracking real time
+        // and a later long lock is not mistaken for a stale gap.
+        self.break_if_stale(now);
+
         if self.is_paused {
             return;
         }
@@ -294,6 +353,7 @@ impl Tracker {
     }
 
     pub fn flush_at(&mut self, now: i64) {
+        self.break_if_stale(now);
         self.close_active_session(now);
     }
 
@@ -498,8 +558,12 @@ mod tests {
         assert!(tracker.notified_limits.contains("code"));
         assert!(!tracker.notified_limits.contains("Development"));
 
-        // 250s: Development category limit reached
-        tracker.heartbeat(now + 250);
+        // 250s: Development category limit reached. Step in heartbeat-sized
+        // increments: a single jump > MAX_GAP_SECS is unobserved time and
+        // breaks the segment.
+        for t in [130, 160, 190, 220, 250] {
+            tracker.heartbeat(now + t);
+        }
         assert!(tracker.notified_limits.contains("code"));
         assert!(tracker.notified_limits.contains("Development"));
 
@@ -520,8 +584,10 @@ mod tests {
             title: "main.rs".to_string(),
         });
 
-        // Reach limit
-        tracker.heartbeat(now + 120);
+        // Reach limit (stepped: jumps > MAX_GAP_SECS break the segment)
+        for t in [30, 60, 90, 120] {
+            tracker.heartbeat(now + t);
+        }
         assert_eq!(tracker.notified_limits.len(), 1);
         assert!(tracker.notified_limits.contains("code"));
 
@@ -667,6 +733,142 @@ mod tests {
         let summaries = tracker.db.get_summary_range(t0 - 10, t0 + 600).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].duration_sec, 45);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_suspend_gap_heartbeat_closes_at_last_seen() {
+        let (db, db_path) = setup_test_db();
+        let config = Config::default();
+        let mut tracker = Tracker::new(db, config);
+        let now = Local::now().timestamp();
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "firefox".to_string(),
+                title: "Mozilla Firefox".to_string(),
+            },
+            now,
+        );
+        tracker.heartbeat(now + 30);
+
+        // Wake 8h later: the first heartbeat must not credit the sleep.
+        tracker.heartbeat(now + 28830);
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0].duration_sec < 120,
+            "sleep was credited: {}s",
+            summaries[0].duration_sec
+        );
+        assert_eq!(tracker.active_app_id(), Some("firefox"));
+
+        // The post-wake segment then accumulates normally.
+        tracker.heartbeat(now + 28860);
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].duration_sec >= 30);
+        assert!(summaries[0].duration_sec < 180);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_suspend_gap_same_app_window_event_starts_new_segment() {
+        let (db, db_path) = setup_test_db();
+        let config = Config::default();
+        let mut tracker = Tracker::new(db, config);
+        let now = Local::now().timestamp();
+
+        let event = WindowEvent {
+            app_id: "firefox".to_string(),
+            title: "Mozilla Firefox".to_string(),
+        };
+        tracker.handle_window_event_at(event.clone(), now);
+        tracker.heartbeat(now + 30);
+
+        // KWin re-emits the same window after wake, before any resume:
+        // it must start a new segment, not stretch the pre-sleep one.
+        tracker.handle_window_event_at(event, now + 28800);
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0].duration_sec < 120,
+            "sleep was credited: {}s",
+            summaries[0].duration_sec
+        );
+
+        tracker.heartbeat(now + 28830);
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries[0].duration_sec, 60);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_suspend_gap_while_paused_credits_nothing() {
+        let (db, db_path) = setup_test_db();
+        let config = Config::default();
+        let mut tracker = Tracker::new(db, config);
+        let now = Local::now().timestamp();
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "firefox".to_string(),
+                title: "Mozilla Firefox".to_string(),
+            },
+            now,
+        );
+        tracker.heartbeat(now + 30);
+        tracker.pause_at(now + 60);
+
+        // Wake while still paused (e.g. lock screen): the window event
+        // only updates focus; nothing is credited across the sleep.
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "firefox".to_string(),
+                title: "Mozilla Firefox".to_string(),
+            },
+            now + 28800,
+        );
+        assert!(tracker.is_paused());
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].duration_sec, 60);
+
+        tracker.resume_at(now + 28810);
+        tracker.heartbeat(now + 28840);
+        let summaries = tracker.db.get_summary_range(now - 10, now + 28860).unwrap();
+        assert_eq!(summaries[0].duration_sec, 90);
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_tracker_backwards_clock_jump_breaks_segment() {
+        let (db, db_path) = setup_test_db();
+        let config = Config::default();
+        let mut tracker = Tracker::new(db, config);
+        let now = Local::now().timestamp();
+
+        tracker.handle_window_event_at(
+            WindowEvent {
+                app_id: "firefox".to_string(),
+                title: "Mozilla Firefox".to_string(),
+            },
+            now,
+        );
+        tracker.heartbeat(now + 30);
+
+        // Wall clock jumps backwards: segment closes at last seen, no
+        // negative or inflated duration is produced.
+        tracker.heartbeat(now - 3600);
+        tracker.heartbeat(now - 3570);
+
+        let summaries = tracker.db.get_summary_range(now - 7200, now + 120).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].duration_sec, 60);
 
         let _ = fs::remove_file(db_path);
     }
