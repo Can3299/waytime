@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[{timestamp}] Config: {}", config_path.display());
 
         let db = Database::open()?;
+        let idle_timeout_secs = config.idle_timeout_secs;
         let mut tracker = Tracker::new(db, config);
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -40,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             e as Box<dyn std::error::Error>
         })?;
         let watcher_handle = watcher.start(event_tx, stop_rx);
-        let mut afk_watcher = AfkWatcher::new().await?;
+        let mut afk_watcher = AfkWatcher::new(idle_timeout_secs).await?;
         let mut sigterm = signal(SignalKind::terminate())?;
 
         let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(30));
