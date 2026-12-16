@@ -51,6 +51,14 @@ pub struct TitleSummary {
     pub duration_sec: i64,
 }
 
+/// Per-app usage totals for one time bucket `[start_ts, end_ts]`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BucketSummary {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub apps: Vec<AppSummary>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppDetailedSummary {
     pub app_id: String,
@@ -233,6 +241,25 @@ impl Database {
         let mut summaries = Vec::new();
         for row in rows {
             summaries.push(row?);
+        }
+        Ok(summaries)
+    }
+
+    /// Aggregate usage per time bucket. Each bucket is `(start_ts, end_ts)` and is
+    /// clamped exactly like [`Database::get_summary_range`], so an interval spanning
+    /// a bucket boundary contributes its overlap to each bucket it touches. Buckets
+    /// are returned in input order, each with apps sorted by duration descending.
+    pub fn get_bucketed_summary_range(
+        &self,
+        buckets: &[(i64, i64)],
+    ) -> Result<Vec<BucketSummary>, rusqlite::Error> {
+        let mut summaries = Vec::with_capacity(buckets.len());
+        for &(start_ts, end_ts) in buckets {
+            summaries.push(BucketSummary {
+                start_ts,
+                end_ts,
+                apps: self.get_summary_range(start_ts, end_ts)?,
+            });
         }
         Ok(summaries)
     }
@@ -687,6 +714,59 @@ mod tests {
             .get_category_summary_range(5000, 6000, &categories)
             .expect("query failed");
         assert!(empty.is_empty());
+
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn test_get_bucketed_summary_range_clamps_across_buckets() {
+        let db_path = temp_db_path("test_bucketed_summary");
+        let db = Database::open_at(&db_path).expect("failed to open database");
+
+        // Intervals spanning the 175 boundary are split by overlap:
+        // firefox 100..200 -> 75 in [0,175), 25 in [175,300)
+        // code    150..250 -> 25 in [0,175), 75 in [175,300)
+        db.insert_interval("firefox", "Mozilla Firefox", 100, 200)
+            .expect("insert failed");
+        db.insert_interval("code", "main.rs", 150, 250)
+            .expect("insert failed");
+
+        let buckets = db
+            .get_bucketed_summary_range(&[(0, 175), (175, 300), (400, 500)])
+            .expect("bucketed query failed");
+
+        assert_eq!(buckets.len(), 3);
+        assert_eq!((buckets[0].start_ts, buckets[0].end_ts), (0, 175));
+        assert_eq!(
+            buckets[0].apps,
+            vec![
+                AppSummary {
+                    app_id: "firefox".to_string(),
+                    duration_sec: 75,
+                },
+                AppSummary {
+                    app_id: "code".to_string(),
+                    duration_sec: 25,
+                },
+            ]
+        );
+        assert_eq!((buckets[1].start_ts, buckets[1].end_ts), (175, 300));
+        assert_eq!(
+            buckets[1].apps,
+            vec![
+                AppSummary {
+                    app_id: "code".to_string(),
+                    duration_sec: 75,
+                },
+                AppSummary {
+                    app_id: "firefox".to_string(),
+                    duration_sec: 25,
+                },
+            ]
+        );
+
+        // Empty bucket yields no apps, not an error.
+        assert!(buckets[2].apps.is_empty());
 
         let _ = fs::remove_file(db_path);
     }

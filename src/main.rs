@@ -1,20 +1,13 @@
-mod afk;
-mod cli;
-pub mod config;
-mod db;
-mod notify;
-mod tracker;
-mod watcher;
-
-use afk::{AfkEvent, AfkWatcher};
 use chrono::Local;
 use clap::Parser;
-use cli::Cli;
-use config::Config;
-use db::Database;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
-use tracker::Tracker;
+use waytime::afk::{AfkEvent, AfkWatcher};
+use waytime::cli::{self, Cli};
+use waytime::config::Config;
+use waytime::db::Database;
+use waytime::tracker::Tracker;
+use waytime::watcher;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Cli::parse();
