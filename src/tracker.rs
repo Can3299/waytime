@@ -8,7 +8,7 @@ use std::collections::HashSet;
 /// awake. Heartbeats arrive every 30s, so a larger gap means the intervening
 /// time was never observed (suspend, stall, ...): the segment must be closed
 /// at the last-seen time instead of being credited across the gap.
-pub const MAX_GAP_SECS: i64 = 90;
+const MAX_GAP_SECS: i64 = 90;
 
 #[derive(Debug)]
 struct ActiveSession {
